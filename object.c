@@ -94,9 +94,62 @@ int object_exists(const ObjectID *id) {
 //
 // Returns 0 on success, -1 on error.
 int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) {
-    // TODO: Implement
-    (void)type; (void)data; (void)len; (void)id_out;
-    return -1;
+    // Step 1: Build header string
+    const char *type_str = (type == OBJ_BLOB) ? "blob" :
+                           (type == OBJ_TREE) ? "tree" : "commit";
+    char header[64];
+    int header_len = snprintf(header, sizeof(header), "%s %zu", type_str, len) + 1;
+    // +1 to include the '\0' terminator as part of the object
+
+    // Step 2: Build full object = header + data
+    size_t full_len = header_len + len;
+    uint8_t *full = malloc(full_len);
+    if (!full) return -1;
+    memcpy(full, header, header_len);
+    memcpy(full + header_len, data, len);
+
+    // Step 3: Compute hash of full object
+    ObjectID id;
+    compute_hash(full, full_len, &id);
+
+    // Step 4: Deduplication — if already stored, done
+    if (object_exists(&id)) {
+        *id_out = id;
+        free(full);
+        return 0;
+    }
+
+    // Step 5: Create shard directory .pes/objects/XX/
+    char path[512];
+    object_path(&id, path, sizeof(path));
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/%.2s", OBJECTS_DIR,
+             path + strlen(OBJECTS_DIR) + 1);
+    mkdir(dir, 0755); // OK if it already exists
+
+    // Step 6: Write to temp file in same directory
+    char tmp_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) { free(full); return -1; }
+    if (write(fd, full, full_len) != (ssize_t)full_len) {
+        close(fd); free(full); return -1;
+    }
+
+    // Step 7: fsync and rename (atomic write)
+    fsync(fd);
+    close(fd);
+    free(full);
+
+    if (rename(tmp_path, path) != 0) return -1;
+
+    // Step 8: fsync the directory
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+
+    // Step 9: Return the hash
+    *id_out = id;
+    return 0;
 }
 
 // Read an object from the store.
@@ -122,7 +175,49 @@ int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out
 // The caller is responsible for calling free(*data_out).
 // Returns 0 on success, -1 on error (file not found, corrupt, etc.).
 int object_read(const ObjectID *id, ObjectType *type_out, void **data_out, size_t *len_out) {
-    // TODO: Implement
-    (void)id; (void)type_out; (void)data_out; (void)len_out;
-    return -1;
+    // Step 1: Get file path
+    char path[512];
+    object_path(id, path, sizeof(path));
+
+    // Step 2: Read entire file
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    size_t full_len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *full = malloc(full_len);
+    if (!full) { fclose(f); return -1; }
+    if (fread(full, 1, full_len, f) != full_len) {
+        fclose(f); free(full); return -1;
+    }
+    fclose(f);
+
+    // Step 3: Verify integrity — recompute hash and compare
+    ObjectID computed;
+    compute_hash(full, full_len, &computed);
+    if (memcmp(computed.hash, id->hash, HASH_SIZE) != 0) {
+        free(full); return -1;
+    }
+
+    // Step 4: Parse header — find the '\0' separator
+    uint8_t *null_pos = memchr(full, '\0', full_len);
+    if (!null_pos) { free(full); return -1; }
+
+    // Step 5: Parse type string
+    if (strncmp((char*)full, "blob", 4) == 0)        *type_out = OBJ_BLOB;
+    else if (strncmp((char*)full, "tree", 4) == 0)   *type_out = OBJ_TREE;
+    else if (strncmp((char*)full, "commit", 6) == 0) *type_out = OBJ_COMMIT;
+    else { free(full); return -1; }
+
+    // Step 6: Copy data portion (after the '\0')
+    uint8_t *data_start = null_pos + 1;
+    size_t data_len = full_len - (data_start - full);
+    void *out = malloc(data_len);
+    if (!out) { free(full); return -1; }
+    memcpy(out, data_start, data_len);
+
+    *data_out = out;
+    *len_out = data_len;
+    free(full);
+    return 0;
 }

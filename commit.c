@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 // Forward declarations (implemented in object.c)
 int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out);
@@ -194,8 +195,55 @@ int head_update(const ObjectID *new_commit) {
 //
 // Returns 0 on success, -1 on error.
 int commit_create(const char *message, ObjectID *commit_id_out) {
-    // TODO: Implement commit creation
-    // (See Lab Appendix for logical steps)
-    (void)message; (void)commit_id_out;
+    Commit commit;
+    memset(&commit, 0, sizeof(Commit));
+
+    // 1. Build tree from index
+    if (tree_from_index(&commit.tree) != 0) {
+        return -1;
+    }
+
+    // 2. Read parent (if exists)
+    ObjectID parent_id;
+    if (head_read(&parent_id) == 0) {
+        commit.parent = parent_id;
+        commit.has_parent = 1;
+    } else {
+        commit.has_parent = 0;
+    }
+
+    // 3. Author + timestamp
+    snprintf(commit.author, sizeof(commit.author), "%s", pes_author());
+    commit.timestamp = (uint64_t)time(NULL);
+
+    // 4. Message
+    snprintf(commit.message, sizeof(commit.message), "%s", message);
+
+    // 5. Serialize
+    void *data;
+    size_t len;
+    if (commit_serialize(&commit, &data, &len) != 0) {
+        return -1;
+    }
+
+    // 6. Write commit object
+    if (object_write(OBJ_COMMIT, data, len, commit_id_out) != 0) {
+        free(data);
+        return -1;
+    }
+    free(data);
+
+    // 7. Update HEAD
+// Update HEAD
+mkdir(".pes/refs", 0755);
+mkdir(".pes/refs/heads", 0755);
+
+FILE *f = fopen(".pes/refs/heads/main", "a");
+if (f) fclose(f);
+
+if (head_update(commit_id_out) != 0) {
     return -1;
+}
+
+return 0;
 }
